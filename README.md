@@ -225,24 +225,30 @@ Le serveur envoie un petit événement au groupe du commerce (hub `/hubs/convers
 (HTML rendu par Razor) : Accueil, Conversations et Mon WhatsApp se mettent à jour sans recharger la page. Le client SignalR
 (`wwwroot/lib/signalr/signalr.min.js`) est versionné avec le projet. Render laisse passer les WebSockets.
 
-## Livraison : bon de livraison envoyé au livreur
+## Livraison : bon diffusé dans le groupe WhatsApp des livreurs
 
-Cas d'usage : une entreprise de livraison dont les clients choisissent un livreur sur sa plateforme (le bouton WhatsApp ouvre une conversation avec le
-numéro du commerce, premier message : « … je souhaite contacter le livreur NOM (réf. livreur-06) … Départ : … Arrivée : … Colis : … »).
+Cas d'usage : une entreprise de livraison dont les clients écrivent au numéro du commerce pour demander une course. L'agent réunit les informations,
+puis **diffuse le bon dans le groupe WhatsApp des livreurs** : le premier livreur qui répond « Je prends » obtient la course.
 
-1. **Annuaire** : dans *Paramètres*, la fiche du commerce contient une ligne par livreur (aucune migration, rien à créer en base) :
-   `LIVREUR | livreur-06 | VIGO SERVICES (VGS) | 22997000000` (référence | nom | numéro WhatsApp avec l'indicatif).
-   Ces lignes sont retirées de la fiche avant l'appel au LLM : il ne voit que la référence et le nom, jamais le numéro.
-2. **Conversation** : l'agent repère la référence dans le premier message et réunit départ, arrivée et colis (et le téléphone du client si WhatsApp ne l'a pas donné).
-   Facultatifs : nom et téléphone du destinataire, heure souhaitée, frais de livraison (tarif de base de la fiche). Si la fiche du commerce les déclare obligatoires, l'agent les exige avant d'envoyer le bon.
-3. **Envoi du bon** : quand tout est réuni, le LLM répond par un bloc `[LIVRAISON]` (voir `ConstructeurPrompt`). `TraitementLot` le lit
-   (`Livraison.LireDemande`), envoie le bon au numéro du livreur avec la session WhatsApp du commerce (`IMessagerie.EnvoyerTexteAsync`) et envoie la confirmation au client.
-   Le bon (`Livraison.FormaterBon`) : titre « BON DE LIVRAISON » + nom du commerce, numéro et date, nature du colis, départ, arrivée, frais, heure,
-   client (avec lien WhatsApp), destinataire, puis un rappel au livreur de ne prendre que les courses de sa zone.
-4. **Garde-fous** : référence inconnue ou champ vide → le commerçant prend la main (même mécanisme que `[RESPONSABLE]`) ;
-   un même bon n'est pas renvoyé dans les 10 minutes (nouvel essai du lot, répétition du LLM) ; si un livreur écrit au numéro du commerce, l'agent ne lui répond pas
-   (le commerçant voit le message dans la conversation).
-5. Le bon n'est pas enregistré en base : seuls le journal (sans adresse ni numéro) et le message du livreur sur WhatsApp en gardent la trace.
+1. **Groupe des livreurs** : dans *Paramètres*, ajoutez à la fiche du commerce une ligne (aucune migration) :
+   `GROUPE | 120363012345678901@g.us` (identifiant du groupe). Le numéro WhatsApp de l'agent doit être membre du groupe.
+   Pour trouver l'identifiant : `GET /group/list` de wuzapi (en-tête `token` de la session du commerce) renvoie les groupes avec leur `JID`.
+   Les lignes `LIVREUR | ...` restent facultatives : elles servent seulement à ce que l'agent ne réponde pas si un livreur écrit en privé au numéro du commerce.
+   Ces lignes (`GROUPE` et `LIVREUR`) sont retirées de la fiche avant l'appel au LLM.
+2. **Conversation** : l'agent réunit départ, arrivée et colis (et le téléphone du client si WhatsApp ne l'a pas donné). Facultatifs : nom et téléphone du destinataire,
+   heure souhaitée, frais (tarif de base de la fiche). Le client ne choisit plus de livreur.
+3. **Diffusion** : le LLM répond par un bloc `[LIVRAISON]` (voir `ConstructeurPrompt`). `TraitementLot` l'envoie dans le groupe (`Livraison.FormaterBonGroupe`,
+   **sans aucun contact** : ni client ni destinataire) et confirme au client que sa demande est diffusée. Le bon est gardé en mémoire (`BonsOuverts`).
+4. **« Je prends »** : un livreur répond au bon (en le citant) par *Je prends*, ou écrit *Je prends BL-jjMM-XXXX*. `WebhookController.TraiterMessageGroupeAsync` désigne le bon
+   (code écrit, sinon message cité, sinon l'unique bon ouvert). La prise se fait sous verrou : **le premier gagne**.
+   - le groupe reçoit « ✅ Bon … pris par … » ; le livreur reçoit en **privé** le bon complet avec le contact du client ; le client est prévenu qu'un livreur a pris sa course ;
+   - un livreur qui répond après reçoit « ❌ déjà pris » (ou « ⌛ expiré »).
+5. **Expiration** : un bon que personne ne prend dans `Livraison:ExpirationMinutes` (30 par défaut, `appsettings.json`) expire. `SurveillanceBons` (toutes les 30 s) prévient le groupe,
+   envoie un message d'attente au client et passe la conversation « À traiter » : le commerçant reprend la main.
+6. **Garde-fous** : groupe absent ou champ vide → le commerçant prend la main ; un même bon n'est pas rediffusé dans les 10 minutes ; seuls les messages du groupe configuré sont lus,
+   et seulement s'ils disent « Je prends » (message court).
+7. **Limite de cette version** : les bons ouverts sont **en mémoire**. Un redémarrage de l'application les fait oublier (le client n'est alors pas prévenu de l'expiration).
+   Évolution prévue : une table `BonLivraison` en base.
 
 ## Limites de l'offre gratuite (déploiement de test)
 

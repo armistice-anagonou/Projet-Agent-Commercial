@@ -44,6 +44,7 @@ public class TraitementLot
     private readonly IConfiguration _config;
     private readonly NotificateurConversations _notificateur;
     private readonly ConvertisseurHeure _heure;
+    private readonly BonsOuverts _bons;
     private readonly ILogger<TraitementLot> _log;
     private readonly SemaphoreSlim _appelsLlm; // limite les appels simultanés au LLM
 
@@ -55,7 +56,7 @@ public class TraitementLot
     public TraitementLot(
         IServiceScopeFactory scopes, FileMessages file, IStockageMedias medias, IOptions<LlmOptions> llmOptions,
         IOptions<TranscriptionOptions> transcription, IConfiguration config,
-        NotificateurConversations notificateur, ConvertisseurHeure heure, ILogger<TraitementLot> log)
+        NotificateurConversations notificateur, ConvertisseurHeure heure, BonsOuverts bons, ILogger<TraitementLot> log)
     {
         _scopes = scopes;
         _file = file;
@@ -65,6 +66,7 @@ public class TraitementLot
         _config = config;
         _notificateur = notificateur;
         _heure = heure;
+        _bons = bons;
         _log = log;
         _appelsLlm = new SemaphoreSlim(Math.Max(1, config.GetValue("Rafales:AppelsLlmSimultanes", 4)));
     }
@@ -204,9 +206,9 @@ public class TraitementLot
             }
             else if (reponse.Contains(Livraison.Marqueur, StringComparison.OrdinalIgnoreCase))
             {
-                // Demande de livraison complète : le bon part chez le livreur, le client reçoit la confirmation.
-                // Si le bon ne peut pas être établi (livreur inconnu, champ vide), on passe la main au commerçant.
-                texteReponse = await EnvoyerBonAsync(messagerie, conversation, livreurs, reponse, ct);
+                // Demande de livraison complète : le bon est diffusé dans le groupe des livreurs, le client reçoit la confirmation.
+                // Si le bon ne peut pas être établi (groupe absent, champ vide), on passe la main au commerçant.
+                texteReponse = await EnvoyerBonAsync(messagerie, conversation, Livraison.ExtraireGroupe(commerce.FicheCommerce), reponse, ct);
                 if (texteReponse is null) raisonAttente = "livraison impossible";
             }
             else
@@ -216,12 +218,13 @@ public class TraitementLot
         await RepondreAsync(messagerie, db, conversation, lot, raisonAttente, texteReponse, texteAttente, ct);
     }
 
-    // Envoie le bon de livraison au livreur. Retourne le message de confirmation à envoyer au client,
+    // Diffuse le bon de livraison dans le groupe des livreurs. Retourne le message de confirmation à envoyer au client,
     // ou null si le bon n'a pas pu être établi (le commerçant prend alors la main).
+    // Le bon est gardé en mémoire (BonsOuverts) : le premier livreur qui répond « Je prends » l'obtient (voir WebhookController).
     // Une erreur d'envoi à WhatsApp remonte : c'est le mécanisme de nouvel essai du lot qui prend le relais.
     // Journal : jamais d'adresse, de numéro ni de contenu.
     private async Task<string?> EnvoyerBonAsync(
-        IMessagerie messagerie, Conversation conversation, IReadOnlyList<Livreur> livreurs, string reponse, CancellationToken ct)
+        IMessagerie messagerie, Conversation conversation, string? groupe, string reponse, CancellationToken ct)
     {
         var demande = Livraison.LireDemande(reponse);
         if (demande is null || !demande.Complete)
@@ -230,35 +233,46 @@ public class TraitementLot
             return null;
         }
 
-        var livreur = Livraison.TrouverLivreur(livreurs, demande.RefLivreur);
-        if (livreur is null)
+        if (groupe is null)
         {
-            _log.LogWarning("Livraison (conversation {ConversationId}) : référence de livreur {Ref} absente de l'annuaire, le commerçant prend la main",
-                conversation.Id, demande.RefLivreur);
+            _log.LogWarning("Livraison (conversation {ConversationId}) : aucune ligne « GROUPE | ...@g.us » dans la fiche du commerce, le commerçant prend la main", conversation.Id);
             return null;
         }
 
-        var message = string.IsNullOrWhiteSpace(demande.MessageClient) ? Livraison.MessageClientParDefaut(livreur) : demande.MessageClient;
+        var message = string.IsNullOrWhiteSpace(demande.MessageClient) ? Livraison.MessageClientParDefaut : demande.MessageClient;
 
-        // Même bon déjà envoyé il y a moins de 10 minutes : on ne le renvoie pas, le client reçoit seulement la confirmation.
+        // Même bon déjà diffusé il y a moins de 10 minutes : on ne le rediffuse pas, le client reçoit seulement la confirmation.
         var maintenant = DateTime.UtcNow;
         foreach (var ancien in _bonsEnvoyes.Where(b => maintenant - b.Value > DureeAntiDoublonBon).Select(b => b.Key).ToList())
             _bonsEnvoyes.TryRemove(ancien, out _);
 
-        var cle = conversation.Id + "|" + Livraison.Empreinte(livreur, demande);
+        var cle = conversation.Id + "|" + Livraison.Empreinte(demande);
         if (_bonsEnvoyes.ContainsKey(cle))
         {
-            _log.LogInformation("Livraison (conversation {ConversationId}) : bon déjà envoyé à {Ref}, pas de doublon", conversation.Id, livreur.Ref);
+            _log.LogInformation("Livraison (conversation {ConversationId}) : bon déjà diffusé, pas de doublon", conversation.Id);
             return message;
         }
 
         var dateLocale = _heure.Locale(maintenant);
-        var bon = Livraison.FormaterBon(demande, conversation.Commerce, conversation, dateLocale, Livraison.NouveauCode(dateLocale));
+        var code = Livraison.NouveauCode(dateLocale);
+        var bonComplet = Livraison.FormaterBon(demande, conversation.Commerce, conversation, dateLocale, code);
+        var bonGroupe = Livraison.FormaterBonGroupe(demande, conversation.Commerce, dateLocale, code, (int)_bons.Duree.TotalMinutes);
 
-        await messagerie.EnvoyerTexteAsync(conversation.Commerce, livreur.Numero, bon, ct);
+        // Le bon est enregistré AVANT l'envoi : un livreur très rapide ne doit pas arriver avant lui.
+        _bons.Ajouter(code, conversation.CommerceId, conversation.Id, groupe, bonComplet);
+        try
+        {
+            var idMessage = await messagerie.EnvoyerTexteAsync(conversation.Commerce, groupe, bonGroupe, ct);
+            _bons.DefinirIdMessage(code, idMessage);
+        }
+        catch
+        {
+            _bons.Retirer(code); // rien n'est parti : le nouvel essai du lot créera un nouveau bon
+            throw;
+        }
         _bonsEnvoyes[cle] = maintenant;
 
-        _log.LogInformation("Livraison (conversation {ConversationId}) : bon de livraison envoyé au livreur {Ref}", conversation.Id, livreur.Ref);
+        _log.LogInformation("Livraison (conversation {ConversationId}) : bon {Code} diffusé dans le groupe des livreurs", conversation.Id, code);
         return message;
     }
 

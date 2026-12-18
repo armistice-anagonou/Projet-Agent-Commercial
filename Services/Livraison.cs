@@ -16,14 +16,14 @@ public record DemandeLivraison(
     string? Destinataire, string? Telephone, string? MessageClient,
     string? Frais = null, string? Heure = null, string? TelephoneDestinataire = null)
 {
-    // Les trois informations indispensables au livreur.
+    // Les trois informations indispensables au livreur (RefLivreur n'est plus utilisé : le bon part dans le groupe des livreurs).
     public bool Complete =>
-        !Livraison.EstVide(RefLivreur) && !Livraison.EstVide(Depart) && !Livraison.EstVide(Arrivee) && !Livraison.EstVide(Colis);
+        !Livraison.EstVide(Depart) && !Livraison.EstVide(Arrivee) && !Livraison.EstVide(Colis);
 }
 
 /// <summary>
 /// Livraison par un livreur de l'annuaire : lecture de l'annuaire, lecture du bloc [LIVRAISON] écrit par le LLM,
-/// mise en forme du bon de livraison envoyé au livreur par WhatsApp.
+/// mise en forme du bon de livraison diffusé dans le groupe WhatsApp des livreurs (et du bon complet envoyé à celui qui le prend).
 ///
 /// L'annuaire se trouve dans la fiche du commerce (page Paramètres), une ligne par livreur :
 ///   LIVREUR | livreur-06 | VIGO SERVICES (VGS) | 22997000000
@@ -48,6 +48,10 @@ public static class Livraison
         foreach (var ligne in fiche.Replace("\r", "").Split('\n'))
         {
             var propre = ligne.Trim();
+
+            // La ligne « GROUPE | id » est retirée de la fiche : le LLM n'a pas à la voir.
+            if (propre.StartsWith("GROUPE", StringComparison.OrdinalIgnoreCase) && propre.Contains('|')) continue;
+
             if (!propre.StartsWith("LIVREUR", StringComparison.OrdinalIgnoreCase) || !propre.Contains('|'))
             {
                 restantes.Add(ligne);
@@ -67,6 +71,46 @@ public static class Livraison
         }
 
         return (string.Join("\n", restantes).Trim(), livreurs);
+    }
+
+    /// <summary>
+    /// L'identifiant du groupe WhatsApp des livreurs, lu dans la fiche du commerce, ligne :
+    ///   GROUPE | 120363012345678901@g.us
+    /// Null si la ligne est absente ou invalide.
+    /// </summary>
+    public static string? ExtraireGroupe(string? fiche)
+    {
+        if (string.IsNullOrWhiteSpace(fiche)) return null;
+
+        foreach (var ligne in fiche.Replace("\r", "").Split('\n'))
+        {
+            var propre = ligne.Trim();
+            if (!propre.StartsWith("GROUPE", StringComparison.OrdinalIgnoreCase) || !propre.Contains('|')) continue;
+
+            var parties = propre.Split('|').Select(p => p.Trim()).ToArray();
+            if (parties.Length < 2) continue;
+
+            var jid = parties[1].ToLowerInvariant();
+            if (jid.Length > 0 && !jid.Contains('@')) jid += "@g.us";
+            if (Regex.IsMatch(jid, @"^[0-9\-]+@g\.us$")) return jid;
+        }
+        return null;
+    }
+
+    // « Je prends », « je le prends », « jprends »... (court : une phrase plus longue est une discussion, pas une prise).
+    private static readonly Regex RegexPrise = new(@"\bje\s+(le\s+)?prends?\b|\bj'?prends?\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex RegexCodeBon = new(@"\bBL-\d{4}-\d{4}\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    /// <summary>Vrai si le message d'un livreur dit qu'il prend la course.</summary>
+    public static bool EstPrise(string? texte) =>
+        !string.IsNullOrWhiteSpace(texte) && texte.Length <= 80 && RegexPrise.IsMatch(texte);
+
+    /// <summary>Le code de bon (BL-jjMM-XXXX) écrit dans le message, en majuscules, ou null.</summary>
+    public static string? CodeDansTexte(string? texte)
+    {
+        if (string.IsNullOrWhiteSpace(texte)) return null;
+        var m = RegexCodeBon.Match(texte);
+        return m.Success ? m.Value.ToUpperInvariant() : null;
     }
 
     /// <summary>Chiffres seuls, 8 à 15. « +229 01 97 00 00 00 » et « 00229... » → « 2290197000000 ». Null si invalide.</summary>
@@ -237,6 +281,31 @@ public static class Livraison
         sb.AppendLine(frais is not null
             ? "💬 Contactez le client dès maintenant pour confirmer le prix et l'heure avant le départ."
             : "💬 Contactez le client dès maintenant et convenez du prix avec lui avant le départ.");
+        return sb.ToString().TrimEnd();
+    }
+
+    /// <summary>
+    /// Le bon diffusé dans le groupe des livreurs : AUCUN contact (ni client, ni destinataire), tout le monde le voit.
+    /// Le bon complet part en privé au livreur qui répond « Je prends ».
+    /// </summary>
+    public static string FormaterBonGroupe(DemandeLivraison demande, Commerce commerce, DateTime dateLocale, string codeBon, int minutesValidite)
+    {
+        var frais = UneLigne(demande.Frais, 120);
+        var heure = UneLigne(demande.Heure, 80) ?? "à préciser par le client";
+
+        var sb = new StringBuilder();
+        sb.AppendLine($"📦 *BON DE LIVRAISON {commerce.Nom.Trim().ToUpperInvariant()}*");
+        sb.AppendLine($"N° *{codeBon}* · {dateLocale:dd/MM/yyyy HH:mm}");
+        sb.AppendLine();
+        sb.AppendLine($"📦 *Nature du colis* : {demande.Colis.Trim()}");
+        sb.AppendLine($"📍 *Départ* : {demande.Depart.Trim()}");
+        sb.AppendLine($"🏁 *Arrivée* : {demande.Arrivee.Trim()}");
+        if (frais is not null)
+            sb.AppendLine($"💰 *Frais de livraison* : {frais}");
+        sb.AppendLine($"🕐 *Heure de livraison* : {heure}");
+        sb.AppendLine();
+        sb.AppendLine("👉 Pour prendre cette course : *répondez à ce message* par *Je prends*.");
+        sb.AppendLine($"⚡ Le premier qui répond la prend. Valable {minutesValidite} min.");
         sb.Append(RappelZone);
         return sb.ToString();
     }
@@ -262,10 +331,10 @@ public static class Livraison
         $"BL-{dateLocale:ddMM}-{Random.Shared.Next(1000, 10000)}";
 
     /// <summary>Message au client quand le LLM n'en a pas écrit.</summary>
-    public static string MessageClientParDefaut(Livreur livreur) =>
-        $"Votre demande de livraison a été transmise à {livreur.Nom}. Il vous contactera très bientôt. Le prix se convient directement avec lui.";
+    public const string MessageClientParDefaut =
+        "Votre demande de livraison a été diffusée à nos livreurs. Dès qu'un livreur la prend, il vous contacte. Le prix se convient directement avec lui.";
 
-    /// <summary>Empreinte d'une demande (livreur + trajet + colis) : sert à ne pas envoyer deux fois le même bon.</summary>
-    public static string Empreinte(Livreur livreur, DemandeLivraison demande) =>
-        string.Join("|", livreur.Numero, CleReference(demande.Depart), CleReference(demande.Arrivee), CleReference(demande.Colis));
+    /// <summary>Empreinte d'une demande (trajet + colis) : sert à ne pas diffuser deux fois le même bon.</summary>
+    public static string Empreinte(DemandeLivraison demande) =>
+        string.Join("|", CleReference(demande.Depart), CleReference(demande.Arrivee), CleReference(demande.Colis));
 }

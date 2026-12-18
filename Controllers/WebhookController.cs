@@ -23,11 +23,16 @@ public class WebhookController : Controller
     private readonly NotificateurConversations _notificateur;
     private readonly IStockageMedias _stockage;
     private readonly IMessagerie _messagerie;
+    private readonly BonsOuverts _bons;
+    private readonly MessagesLivraison _livraison;
 
     public WebhookController(
         ILogger<WebhookController> log, IOptions<WuzapiOptions> opt, IServiceMessages messages, FileMessages file, AppDbContext db,
-        NotificateurConversations notificateur, IStockageMedias stockage, IMessagerie messagerie)
+        NotificateurConversations notificateur, IStockageMedias stockage, IMessagerie messagerie,
+        BonsOuverts bons, MessagesLivraison livraison)
     {
+        _bons = bons;
+        _livraison = livraison;
         _messagerie = messagerie;
         _notificateur = notificateur;
         _stockage = stockage;
@@ -123,6 +128,13 @@ public class WebhookController : Controller
             return Ok();
         }
 
+        // Groupe WhatsApp : seul le groupe des livreurs nous intéresse, et seulement pour « Je prends ».
+        if (msg.Groupe || msg.Chat?.EndsWith("@g.us", StringComparison.Ordinal) == true)
+        {
+            await TraiterMessageGroupeAsync(commerceId.Value, msg);
+            return Ok();
+        }
+
         // On ne garde que les discussions privées : ni groupes, ni statuts, ni chaînes.
         var chatPrive = msg.Chat is not null
             && (msg.Chat.EndsWith("@s.whatsapp.net", StringComparison.Ordinal)
@@ -200,7 +212,9 @@ public class WebhookController : Controller
         string? Base64 = null,
         string Cles = "", // noms des clés à la racine du JSON (diagnostic, jamais de valeurs)
         string ClesMessage = "", // noms des clés de event.Message, par exemple audioMessage (diagnostic, jamais de valeurs)
-        DemandeMedia? Demande = null); // champs du message média, pour le télécharger auprès de wuzapi
+        DemandeMedia? Demande = null, // champs du message média, pour le télécharger auprès de wuzapi
+        string? Expediteur = null, // identifiant WhatsApp de l'auteur du message (dans un groupe : le livreur)
+        string? MessageCite = null); // identifiant du message auquel celui-ci répond (citation)
 
     // Message prêt à être enregistré : le texte lu par l'agent et, pour un média, son fichier stocké.
     private record ContenuPret(TypeContenu Type, string Texte, string? Chemin = null, string? Mime = null, int? Duree = null);
@@ -308,6 +322,9 @@ public class WebhookController : Controller
                     DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var d))
                 date = DatesUtc.EnUtc(d); // Npgsql exige Kind = Utc pour une colonne timestamptz
 
+            // Message cité (réponse à un message) : extendedTextMessage.contextInfo.stanzaID
+            var citeId = Chaine(PropSansCasse(PropSansCasse(PropSansCasse(message, "extendedTextMessage"), "contextInfo"), "stanzaID"));
+
             return new MessageWuzapi(
                 TypeEvenement: Chaine(Prop(racine, "type")),
                 IdMessage: Chaine(Prop(info, "ID")),
@@ -324,7 +341,9 @@ public class WebhookController : Controller
                 Base64: base64,
                 Cles: string.Join(",", cles),
                 ClesMessage: message.ValueKind == JsonValueKind.Object ? string.Join(",", message.EnumerateObject().Select(p => p.Name)) : "",
-                Demande: demande);
+                Demande: demande,
+                Expediteur: Chaine(Prop(info, "Sender")),
+                MessageCite: citeId);
         }
         catch (JsonException)
         {
@@ -470,6 +489,82 @@ public class WebhookController : Controller
         {
             _log.LogWarning(ex, "Média {Type} ({Id}) : téléchargement impossible auprès de wuzapi", type, msg.IdMessage);
             return null;
+        }
+    }
+
+    // Un message dans le groupe des livreurs. Seul « Je prends » (sur un bon ouvert) déclenche quelque chose ; le reste est ignoré.
+    // Journal : jamais de contenu ni de numéro.
+    private async Task TraiterMessageGroupeAsync(Guid commerceId, MessageWuzapi msg)
+    {
+        if (!Livraison.EstPrise(msg.Texte)) return;
+
+        var commerce = await _db.Commerces.AsNoTracking().FirstOrDefaultAsync(c => c.Id == commerceId);
+        if (commerce is null) return;
+
+        var groupe = Livraison.ExtraireGroupe(commerce.FicheCommerce);
+        if (groupe is null || !string.Equals(groupe, msg.Chat, StringComparison.OrdinalIgnoreCase)) return;
+
+        // Qui prend : son vrai numéro si wuzapi le donne, sinon son identifiant WhatsApp (@lid) qui sert aussi à lui écrire.
+        var numero = msg.NumeroTelephone ?? NumeroDepuisJid(msg.Expediteur);
+        var cible = numero ?? msg.Expediteur;
+        if (string.IsNullOrWhiteSpace(cible))
+        {
+            _log.LogWarning("« Je prends » ignoré : expéditeur du message de groupe inconnu ({Id})", msg.IdMessage);
+            return;
+        }
+        var nom = string.IsNullOrWhiteSpace(msg.NomClient) ? "un livreur" : msg.NomClient.Trim();
+
+        var (resultat, bon) = _bons.TenterPrendre(commerceId, Livraison.CodeDansTexte(msg.Texte), msg.MessageCite, nom);
+        _log.LogInformation("« Je prends » dans le groupe des livreurs : {Resultat} (bon {Code})", resultat, bon?.Code ?? "(aucun)");
+
+        switch (resultat)
+        {
+            case ResultatPrise.Pris when bon is not null:
+                await EcrireAuGroupeAsync(commerce, groupe, $"✅ Bon *{bon.Code}* pris par *{nom}*. Il n'est plus disponible pour les autres livreurs.");
+
+                // Le bon complet (avec le contact du client) part en privé chez le livreur.
+                try
+                {
+                    await _messagerie.EnvoyerTexteAsync(commerce, cible,
+                        $"✅ Vous avez pris le bon *{bon.Code}*. Voici les détails :\n\n{bon.TexteComplet}");
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _log.LogWarning("Bon {Code} pris, mais envoi privé au livreur impossible ({Erreur})", bon.Code, ex.Message);
+                    await EcrireAuGroupeAsync(commerce, groupe,
+                        $"⚠️ {nom}, je n'ai pas pu vous écrire en privé pour le bon *{bon.Code}*. Écrivez-moi directement en message privé.");
+                }
+
+                // Le client sait que sa course est prise.
+                await _livraison.PrevenirClientAsync(bon.ConversationId,
+                    $"Bonne nouvelle : {nom} a pris votre livraison et va vous contacter très bientôt. Le prix final et l'heure se confirment directement avec lui.",
+                    attenteResponsable: false);
+                break;
+
+            case ResultatPrise.DejaPris when bon is not null:
+                await EcrireAuGroupeAsync(commerce, groupe, $"❌ {nom}, le bon *{bon.Code}* a déjà été pris par *{bon.PreneurNom}*.");
+                break;
+
+            case ResultatPrise.Expire when bon is not null:
+                await EcrireAuGroupeAsync(commerce, groupe, $"⌛ {nom}, le bon *{bon.Code}* a expiré.");
+                break;
+
+            case ResultatPrise.Ambigu:
+                await EcrireAuGroupeAsync(commerce, groupe,
+                    $"{nom}, plusieurs bons sont ouverts : répondez directement au bon voulu, ou écrivez *Je prends BL-xxxx-xxxx* avec son numéro.");
+                break;
+        }
+    }
+
+    private async Task EcrireAuGroupeAsync(Commerce commerce, string groupe, string texte)
+    {
+        try
+        {
+            await _messagerie.EnvoyerTexteAsync(commerce, groupe, texte);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _log.LogWarning("Message dans le groupe des livreurs impossible ({Erreur})", ex.Message);
         }
     }
 

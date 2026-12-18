@@ -132,6 +132,11 @@ builder.Services.AddSignalR();
 builder.Services.AddSingleton<NotificateurConversations>();
 builder.Services.AddHostedService<TraitementMessagesService>();
 
+// Livraison : bons diffusés dans le groupe des livreurs (en mémoire), surveillance de leur expiration, messages au client.
+builder.Services.AddSingleton<BonsOuverts>();
+builder.Services.AddScoped<MessagesLivraison>();
+builder.Services.AddHostedService<SurveillanceBons>();
+
 // wuzapi : le jeton admin et la clé HMAC viennent des secrets Codespaces
 // WUZAPI_ADMIN_TOKEN et WUZAPI_HMAC_KEY.
 builder.Services.Configure<WuzapiOptions>(o =>

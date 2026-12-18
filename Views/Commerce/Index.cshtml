@@ -32,6 +32,10 @@
             <code>LIVREUR | livreur-06 | VIGO SERVICES (VGS) | 22997000000</code>
             (référence | nom | numéro WhatsApp avec l’indicatif, sans « + »). L’agent ne voit que la référence et le nom du livreur : le numéro ne sert qu’à envoyer le bon.
         </div>
+        <div class="param-aide">
+            <strong>Groupe des livreurs :</strong> pour diffuser les bons dans le groupe WhatsApp de vos livreurs (le premier qui répond « Je prends » à un bon l’obtient),
+            ajoutez une ligne <code>GROUPE | 120363012345678901@g.us</code> (identifiant du groupe). Le numéro WhatsApp de l’agent doit être membre du groupe.
+        </div>
         <span asp-validation-for="FicheCommerce" class="text-danger"></span>
     </div>
 
