@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.RegularExpressions;
 using Agent24.Data;
@@ -42,13 +43,19 @@ public class TraitementLot
     private readonly LlmOptions _llmOptions;
     private readonly IConfiguration _config;
     private readonly NotificateurConversations _notificateur;
+    private readonly ConvertisseurHeure _heure;
     private readonly ILogger<TraitementLot> _log;
     private readonly SemaphoreSlim _appelsLlm; // limite les appels simultanés au LLM
+
+    // Bons de livraison déjà envoyés (empreinte -> date) : évite un doublon si le lot est réessayé après l'envoi du bon,
+    // ou si le LLM répète le bloc [LIVRAISON]. En mémoire seulement : suffisant pour un nouvel essai à quelques secondes.
+    private static readonly TimeSpan DureeAntiDoublonBon = TimeSpan.FromMinutes(10);
+    private readonly ConcurrentDictionary<string, DateTime> _bonsEnvoyes = new();
 
     public TraitementLot(
         IServiceScopeFactory scopes, FileMessages file, IStockageMedias medias, IOptions<LlmOptions> llmOptions,
         IOptions<TranscriptionOptions> transcription, IConfiguration config,
-        NotificateurConversations notificateur, ILogger<TraitementLot> log)
+        NotificateurConversations notificateur, ConvertisseurHeure heure, ILogger<TraitementLot> log)
     {
         _scopes = scopes;
         _file = file;
@@ -57,6 +64,7 @@ public class TraitementLot
         _llmOptions = llmOptions.Value;
         _config = config;
         _notificateur = notificateur;
+        _heure = heure;
         _log = log;
         _appelsLlm = new SemaphoreSlim(Math.Max(1, config.GetValue("Rafales:AppelsLlmSimultanes", 4)));
     }
@@ -117,6 +125,18 @@ public class TraitementLot
             return;
         }
 
+        // Un livreur de l'annuaire qui répond au numéro du commerce n'est pas un client : l'agent ne lui répond pas
+        // (le commerçant voit son message dans la conversation et lui répond lui-même).
+        var (_, livreurs) = Livraison.ExtraireAnnuaire(commerce.FicheCommerce);
+        if (Livraison.EstConversationDeLivreur(livreurs, conversation))
+        {
+            MarquerTraites(lot);
+            await db.SaveChangesAsync(ct);
+            _log.LogInformation("Lot de {Nombre} message(s) : conversation {ConversationId} d'un livreur, l'agent ne répond pas",
+                lot.Count, conversation.Id);
+            return;
+        }
+
         // L'agent prend le lot en charge : les messages du client sont marqués comme lus (coches bleues).
         var messagerie = scope.ServiceProvider.GetRequiredService<IMessagerie>();
         await messagerie.MarquerLuAsync(commerce, conversation.NumeroClient,
@@ -152,7 +172,7 @@ public class TraitementLot
             // Étape 1 : préparer le lot. Étape 2 : répondre.
             // Si le LLM ou l'envoi échoue, l'exception remonte : c'est le mécanisme de nouvel essai qui prend le relais.
             var historique = await PreparerLotAsync(scope, db, conversation, lot, ct);
-            var prompt = ConstructeurPrompt.Construire(commerce);
+            var prompt = ConstructeurPrompt.Construire(commerce, telephoneClientConnu: Livraison.NumeroConnu(conversation) is not null);
 
             var llm = scope.ServiceProvider.GetRequiredService<IFournisseurLlm>();
             string reponse;
@@ -182,11 +202,64 @@ public class TraitementLot
                 raisonAttente = "demande de responsable";
                 texteAttente = ExtraireMessageAttente(reponse); // le texte qui suit le marqueur, ou null s'il est vide
             }
+            else if (reponse.Contains(Livraison.Marqueur, StringComparison.OrdinalIgnoreCase))
+            {
+                // Demande de livraison complète : le bon part chez le livreur, le client reçoit la confirmation.
+                // Si le bon ne peut pas être établi (livreur inconnu, champ vide), on passe la main au commerçant.
+                texteReponse = await EnvoyerBonAsync(messagerie, conversation, livreurs, reponse, ct);
+                if (texteReponse is null) raisonAttente = "livraison impossible";
+            }
             else
                 texteReponse = reponse;
         }
 
         await RepondreAsync(messagerie, db, conversation, lot, raisonAttente, texteReponse, texteAttente, ct);
+    }
+
+    // Envoie le bon de livraison au livreur. Retourne le message de confirmation à envoyer au client,
+    // ou null si le bon n'a pas pu être établi (le commerçant prend alors la main).
+    // Une erreur d'envoi à WhatsApp remonte : c'est le mécanisme de nouvel essai du lot qui prend le relais.
+    // Journal : jamais d'adresse, de numéro ni de contenu.
+    private async Task<string?> EnvoyerBonAsync(
+        IMessagerie messagerie, Conversation conversation, IReadOnlyList<Livreur> livreurs, string reponse, CancellationToken ct)
+    {
+        var demande = Livraison.LireDemande(reponse);
+        if (demande is null || !demande.Complete)
+        {
+            _log.LogWarning("Livraison (conversation {ConversationId}) : bloc [LIVRAISON] incomplet, le commerçant prend la main", conversation.Id);
+            return null;
+        }
+
+        var livreur = Livraison.TrouverLivreur(livreurs, demande.RefLivreur);
+        if (livreur is null)
+        {
+            _log.LogWarning("Livraison (conversation {ConversationId}) : référence de livreur {Ref} absente de l'annuaire, le commerçant prend la main",
+                conversation.Id, demande.RefLivreur);
+            return null;
+        }
+
+        var message = string.IsNullOrWhiteSpace(demande.MessageClient) ? Livraison.MessageClientParDefaut(livreur) : demande.MessageClient;
+
+        // Même bon déjà envoyé il y a moins de 10 minutes : on ne le renvoie pas, le client reçoit seulement la confirmation.
+        var maintenant = DateTime.UtcNow;
+        foreach (var ancien in _bonsEnvoyes.Where(b => maintenant - b.Value > DureeAntiDoublonBon).Select(b => b.Key).ToList())
+            _bonsEnvoyes.TryRemove(ancien, out _);
+
+        var cle = conversation.Id + "|" + Livraison.Empreinte(livreur, demande);
+        if (_bonsEnvoyes.ContainsKey(cle))
+        {
+            _log.LogInformation("Livraison (conversation {ConversationId}) : bon déjà envoyé à {Ref}, pas de doublon", conversation.Id, livreur.Ref);
+            return message;
+        }
+
+        var dateLocale = _heure.Locale(maintenant);
+        var bon = Livraison.FormaterBon(demande, conversation.Commerce, conversation, dateLocale, Livraison.NouveauCode(dateLocale));
+
+        await messagerie.EnvoyerTexteAsync(conversation.Commerce, livreur.Numero, bon, ct);
+        _bonsEnvoyes[cle] = maintenant;
+
+        _log.LogInformation("Livraison (conversation {ConversationId}) : bon de livraison envoyé au livreur {Ref}", conversation.Id, livreur.Ref);
+        return message;
     }
 
     // Retire le marqueur [RESPONSABLE] de la réponse du LLM : le texte restant (nettoyé, 300 caractères au plus)

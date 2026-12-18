@@ -27,6 +27,11 @@
         <textarea asp-for="FicheCommerce" class="form-control" rows="14"
                   placeholder="Exemple : Nous sommes une épicerie de quartier. Nous vendons du riz parfumé (25 kg à 18 000 F), de l’huile végétale (5 L à 6 500 F)… Nous sommes ouverts tous les jours de 8 h à 19 h. Nous livrons à Cotonou."></textarea>
         <div class="param-aide">Rédigez comme pour répondre à un client. Aucun format n’est imposé.</div>
+        <div class="param-aide">
+            <strong>Livraison :</strong> pour que l’agent envoie les bons de livraison à vos livreurs, ajoutez une ligne par livreur, sous la forme
+            <code>LIVREUR | livreur-06 | VIGO SERVICES (VGS) | 22997000000</code>
+            (référence | nom | numéro WhatsApp avec l’indicatif, sans « + »). L’agent ne voit que la référence et le nom du livreur : le numéro ne sert qu’à envoyer le bon.
+        </div>
         <span asp-validation-for="FicheCommerce" class="text-danger"></span>
     </div>
 

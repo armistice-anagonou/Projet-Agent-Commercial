@@ -225,6 +225,22 @@ Le serveur envoie un petit événement au groupe du commerce (hub `/hubs/convers
 (HTML rendu par Razor) : Accueil, Conversations et Mon WhatsApp se mettent à jour sans recharger la page. Le client SignalR
 (`wwwroot/lib/signalr/signalr.min.js`) est versionné avec le projet. Render laisse passer les WebSockets.
 
+## Livraison : bon de livraison envoyé au livreur
+
+Cas d'usage : une entreprise de livraison dont les clients choisissent un livreur sur sa plateforme (le bouton WhatsApp ouvre une conversation avec le
+numéro du commerce, premier message : « … je souhaite contacter le livreur NOM (réf. livreur-06) … Départ : … Arrivée : … Colis : … »).
+
+1. **Annuaire** : dans *Paramètres*, la fiche du commerce contient une ligne par livreur (aucune migration, rien à créer en base) :
+   `LIVREUR | livreur-06 | VIGO SERVICES (VGS) | 22997000000` (référence | nom | numéro WhatsApp avec l'indicatif).
+   Ces lignes sont retirées de la fiche avant l'appel au LLM : il ne voit que la référence et le nom, jamais le numéro.
+2. **Conversation** : l'agent repère la référence dans le premier message et réunit départ, arrivée et colis (et le téléphone du client si WhatsApp ne l'a pas donné).
+3. **Envoi du bon** : quand tout est réuni, le LLM répond par un bloc `[LIVRAISON]` (voir `ConstructeurPrompt`). `TraitementLot` le lit
+   (`Livraison.LireDemande`), envoie le bon au numéro du livreur avec la session WhatsApp du commerce (`IMessagerie.EnvoyerTexteAsync`) et envoie la confirmation au client.
+4. **Garde-fous** : référence inconnue ou champ vide → le commerçant prend la main (même mécanisme que `[RESPONSABLE]`) ;
+   un même bon n'est pas renvoyé dans les 10 minutes (nouvel essai du lot, répétition du LLM) ; si un livreur écrit au numéro du commerce, l'agent ne lui répond pas
+   (le commerçant voit le message dans la conversation).
+5. Le bon n'est pas enregistré en base : seuls le journal (sans adresse ni numéro) et le message du livreur sur WhatsApp en gardent la trace.
+
 ## Limites de l'offre gratuite (déploiement de test)
 
 - Render endort le service après 15 minutes sans trafic entrant : un service endormi **ne reçoit aucun message WhatsApp**.

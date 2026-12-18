@@ -1,0 +1,229 @@
+using System.Text;
+using System.Text.RegularExpressions;
+using Agent24.Models;
+
+namespace Agent24.Services;
+
+/// <summary>Un livreur de l'annuaire. Numero = chiffres seuls, format international (ex. 22997000000).</summary>
+public record Livreur(string Ref, string Nom, string Numero);
+
+/// <summary>
+/// Ce que le LLM transmet quand la demande de livraison est complète (voir le bloc [LIVRAISON] du prompt).
+/// MessageClient : le texte à renvoyer au client (peut être vide : un message par défaut est alors utilisé).
+/// </summary>
+public record DemandeLivraison(
+    string RefLivreur, string Depart, string Arrivee, string Colis,
+    string? Destinataire, string? Telephone, string? MessageClient)
+{
+    // Les trois informations indispensables au livreur.
+    public bool Complete =>
+        !Livraison.EstVide(RefLivreur) && !Livraison.EstVide(Depart) && !Livraison.EstVide(Arrivee) && !Livraison.EstVide(Colis);
+}
+
+/// <summary>
+/// Livraison par un livreur de l'annuaire : lecture de l'annuaire, lecture du bloc [LIVRAISON] écrit par le LLM,
+/// mise en forme du bon de livraison envoyé au livreur par WhatsApp.
+///
+/// L'annuaire se trouve dans la fiche du commerce (page Paramètres), une ligne par livreur :
+///   LIVREUR | livreur-06 | VIGO SERVICES (VGS) | 22997000000
+/// Ces lignes sont retirées de la fiche avant l'envoi au LLM : il ne voit jamais les numéros des livreurs.
+/// </summary>
+public static class Livraison
+{
+    public const string Marqueur = "[LIVRAISON]";
+
+    // ---------------------------------------------------------------- Annuaire
+
+    /// <summary>
+    /// Sépare la fiche du commerce en : la fiche sans les lignes LIVREUR, et la liste des livreurs valides.
+    /// Une ligne LIVREUR mal formée (numéro trop court, champ manquant) est retirée de la fiche et ignorée.
+    /// </summary>
+    public static (string Fiche, IReadOnlyList<Livreur> Livreurs) ExtraireAnnuaire(string? fiche)
+    {
+        var livreurs = new List<Livreur>();
+        if (string.IsNullOrWhiteSpace(fiche)) return ("", livreurs);
+
+        var restantes = new List<string>();
+        foreach (var ligne in fiche.Replace("\r", "").Split('\n'))
+        {
+            var propre = ligne.Trim();
+            if (!propre.StartsWith("LIVREUR", StringComparison.OrdinalIgnoreCase) || !propre.Contains('|'))
+            {
+                restantes.Add(ligne);
+                continue;
+            }
+
+            // LIVREUR | réf | nom | numéro
+            var parties = propre.Split('|').Select(p => p.Trim()).ToArray();
+            if (parties.Length < 4) continue;
+
+            var reference = parties[1];
+            var nom = parties[2];
+            var numero = NormaliserNumero(parties[3]);
+            if (reference.Length == 0 || nom.Length == 0 || numero is null) continue;
+
+            livreurs.Add(new Livreur(reference, nom, numero));
+        }
+
+        return (string.Join("\n", restantes).Trim(), livreurs);
+    }
+
+    /// <summary>Chiffres seuls, 8 à 15. « +229 01 97 00 00 00 » et « 00229... » → « 2290197000000 ». Null si invalide.</summary>
+    public static string? NormaliserNumero(string? brut)
+    {
+        if (string.IsNullOrWhiteSpace(brut)) return null;
+
+        var chiffres = new string(brut.Where(char.IsAsciiDigit).ToArray());
+        if (chiffres.StartsWith("00")) chiffres = chiffres[2..];
+
+        // Numéro béninois écrit sans l'indicatif (10 chiffres commençant par 01) : on ajoute 229.
+        if (chiffres.Length == 10 && chiffres.StartsWith("01")) chiffres = "229" + chiffres;
+
+        return chiffres.Length is >= 8 and <= 15 ? chiffres : null;
+    }
+
+    /// <summary>Retrouve un livreur par sa référence (sans tenir compte de la casse, des espaces ni des tirets).</summary>
+    public static Livreur? TrouverLivreur(IReadOnlyList<Livreur> livreurs, string? reference)
+    {
+        var cle = CleReference(reference);
+        return cle.Length == 0 ? null : livreurs.FirstOrDefault(l => CleReference(l.Ref) == cle);
+    }
+
+    private static string CleReference(string? valeur) =>
+        new string((valeur ?? "").Where(char.IsLetterOrDigit).ToArray()).ToLowerInvariant();
+
+    /// <summary>
+    /// Vrai si la conversation est celle d'un livreur de l'annuaire (il répond au numéro du commerce) :
+    /// l'agent ne doit pas lui répondre comme à un client. Fonctionne si le vrai numéro est connu
+    /// (NumeroTelephone, ou NumeroClient en @s.whatsapp.net).
+    /// </summary>
+    public static bool EstConversationDeLivreur(IReadOnlyList<Livreur> livreurs, Conversation conversation)
+    {
+        if (livreurs.Count == 0) return false;
+
+        var numero = NumeroConnu(conversation);
+        return numero is not null && livreurs.Any(l => l.Numero == numero);
+    }
+
+    /// <summary>Le vrai numéro du client (chiffres seuls) s'il est connu, sinon null (cas d'un identifiant @lid sans numéro).</summary>
+    public static string? NumeroConnu(Conversation conversation)
+    {
+        var direct = NormaliserNumero(conversation.NumeroTelephone);
+        if (direct is not null) return direct;
+
+        const string suffixe = "@s.whatsapp.net";
+        var chat = conversation.NumeroClient ?? "";
+        return chat.EndsWith(suffixe, StringComparison.Ordinal) ? NormaliserNumero(chat[..^suffixe.Length]) : null;
+    }
+
+    // ---------------------------------------------------------------- Lecture de la réponse du LLM
+
+    /// <summary>
+    /// Lit un bloc de ce format (le texte avant le marqueur est ignoré) :
+    ///   [LIVRAISON]
+    ///   livreur: livreur-06
+    ///   depart: ...
+    ///   arrivee: ...
+    ///   colis: ...
+    ///   destinataire: ...        (facultatif)
+    ///   telephone: ...           (facultatif)
+    ///   ---
+    ///   Message pour le client.
+    /// Retourne null si le marqueur est absent.
+    /// </summary>
+    public static DemandeLivraison? LireDemande(string reponse)
+    {
+        var debut = reponse.IndexOf(Marqueur, StringComparison.OrdinalIgnoreCase);
+        if (debut < 0) return null;
+
+        var corps = reponse[(debut + Marqueur.Length)..].Replace("\r", "");
+        var champs = new Dictionary<string, string>();
+        var lignesMessage = new List<string>();
+        var apresSeparateur = false;
+
+        foreach (var brute in corps.Split('\n'))
+        {
+            var ligne = brute.Trim();
+
+            if (!apresSeparateur)
+            {
+                if (Regex.IsMatch(ligne, @"^-{3,}$")) { apresSeparateur = true; continue; }
+
+                var m = Regex.Match(ligne,
+                    @"^[\*\-\s]*(?<cle>livreur|depart|départ|arrivee|arrivée|colis|destinataire|telephone|téléphone)[\*\s]*:\s*(?<val>.*)$",
+                    RegexOptions.IgnoreCase);
+                if (m.Success)
+                {
+                    champs[SansAccents(m.Groups["cle"].Value)] = m.Groups["val"].Value.Trim().Trim('*').Trim();
+                    continue;
+                }
+
+                if (ligne.Length == 0) continue; // ligne vide entre les champs
+            }
+
+            lignesMessage.Add(ligne);
+        }
+
+        var message = Regex.Replace(string.Join("\n", lignesMessage).Trim(), @"\n{3,}", "\n\n");
+
+        return new DemandeLivraison(
+            champs.GetValueOrDefault("livreur", ""),
+            champs.GetValueOrDefault("depart", ""),
+            champs.GetValueOrDefault("arrivee", ""),
+            champs.GetValueOrDefault("colis", ""),
+            Nettoyer(champs.GetValueOrDefault("destinataire")),
+            Nettoyer(champs.GetValueOrDefault("telephone")),
+            message.Length == 0 ? null : message);
+    }
+
+    /// <summary>Vrai pour une valeur vide ou sans lettre ni chiffre (« … », « - », « ? »).</summary>
+    public static bool EstVide(string? valeur) => string.IsNullOrWhiteSpace(valeur) || !valeur.Any(char.IsLetterOrDigit);
+
+    private static string? Nettoyer(string? valeur) => EstVide(valeur) ? null : valeur!.Trim();
+
+    private static string SansAccents(string texte) =>
+        texte.ToLowerInvariant().Replace('é', 'e').Replace('è', 'e');
+
+    // ---------------------------------------------------------------- Bon de livraison
+
+    /// <summary>
+    /// Le bon envoyé au livreur. Le numéro du client vient en priorité de la conversation (fiable), sinon de ce que
+    /// le client a écrit. L'heure est affichée dans le fuseau du commerce.
+    /// </summary>
+    public static string FormaterBon(
+        DemandeLivraison demande, Commerce commerce, Conversation conversation, DateTime dateLocale, string codeBon)
+    {
+        var telephone = NumeroConnu(conversation) ?? NormaliserNumero(demande.Telephone);
+        var nomClient = string.IsNullOrWhiteSpace(conversation.NomClient) ? null : conversation.NomClient.Trim();
+
+        var sb = new StringBuilder();
+        sb.AppendLine("📦 *NOUVEAU BON DE LIVRAISON*");
+        sb.AppendLine($"N° {codeBon} · {dateLocale:dd/MM/yyyy HH:mm}");
+        sb.AppendLine();
+        sb.AppendLine($"📍 *Départ* : {demande.Depart.Trim()}");
+        sb.AppendLine($"🏁 *Arrivée* : {demande.Arrivee.Trim()}");
+        sb.AppendLine($"📦 *Colis* : {demande.Colis.Trim()}");
+        if (demande.Destinataire is not null)
+            sb.AppendLine($"👤 *Destinataire* : {demande.Destinataire}");
+        sb.AppendLine();
+
+        sb.Append("☎️ *Client* : ");
+        if (nomClient is not null) sb.Append(nomClient).Append(" · ");
+        sb.AppendLine(telephone is not null ? $"+{telephone} (https://wa.me/{telephone})" : "joignable via le WhatsApp de " + commerce.Nom);
+        sb.AppendLine();
+        sb.Append("💬 Contactez le client dès maintenant et convenez du prix avec lui avant le départ.");
+        return sb.ToString();
+    }
+
+    /// <summary>Un code court pour retrouver un bon : BL-jjMM-XXXX.</summary>
+    public static string NouveauCode(DateTime dateLocale) =>
+        $"BL-{dateLocale:ddMM}-{Random.Shared.Next(1000, 10000)}";
+
+    /// <summary>Message au client quand le LLM n'en a pas écrit.</summary>
+    public static string MessageClientParDefaut(Livreur livreur) =>
+        $"Votre demande de livraison a été transmise à {livreur.Nom}. Il vous contactera très bientôt. Le prix se convient directement avec lui.";
+
+    /// <summary>Empreinte d'une demande (livreur + trajet + colis) : sert à ne pas envoyer deux fois le même bon.</summary>
+    public static string Empreinte(Livreur livreur, DemandeLivraison demande) =>
+        string.Join("|", livreur.Numero, CleReference(demande.Depart), CleReference(demande.Arrivee), CleReference(demande.Colis));
+}
