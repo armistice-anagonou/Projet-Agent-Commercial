@@ -13,7 +13,8 @@ public record Livreur(string Ref, string Nom, string Numero);
 /// </summary>
 public record DemandeLivraison(
     string RefLivreur, string Depart, string Arrivee, string Colis,
-    string? Destinataire, string? Telephone, string? MessageClient)
+    string? Destinataire, string? Telephone, string? MessageClient,
+    string? Frais = null, string? Heure = null, string? TelephoneDestinataire = null)
 {
     // Les trois informations indispensables au livreur.
     public bool Complete =>
@@ -125,8 +126,11 @@ public static class Livraison
     ///   depart: ...
     ///   arrivee: ...
     ///   colis: ...
-    ///   destinataire: ...        (facultatif)
-    ///   telephone: ...           (facultatif)
+    ///   destinataire: ...              (facultatif : nom de la personne qui reçoit)
+    ///   telephone_destinataire: ...    (facultatif)
+    ///   telephone: ...                 (facultatif : téléphone du client)
+    ///   frais: ...                     (facultatif : frais de livraison)
+    ///   heure: ...                     (facultatif : heure de livraison souhaitée)
     ///   ---
     ///   Message pour le client.
     /// Retourne null si le marqueur est absent.
@@ -150,7 +154,7 @@ public static class Livraison
                 if (Regex.IsMatch(ligne, @"^-{3,}$")) { apresSeparateur = true; continue; }
 
                 var m = Regex.Match(ligne,
-                    @"^[\*\-\s]*(?<cle>livreur|depart|départ|arrivee|arrivée|colis|destinataire|telephone|téléphone)[\*\s]*:\s*(?<val>.*)$",
+                    @"^[\*\-\s]*(?<cle>telephone_destinataire|téléphone_destinataire|livreur|depart|départ|arrivee|arrivée|colis|destinataire|telephone|téléphone|frais|heure)[\*\s]*:\s*(?<val>.*)$",
                     RegexOptions.IgnoreCase);
                 if (m.Success)
                 {
@@ -173,7 +177,10 @@ public static class Livraison
             champs.GetValueOrDefault("colis", ""),
             Nettoyer(champs.GetValueOrDefault("destinataire")),
             Nettoyer(champs.GetValueOrDefault("telephone")),
-            message.Length == 0 ? null : message);
+            message.Length == 0 ? null : message,
+            Nettoyer(champs.GetValueOrDefault("frais")),
+            Nettoyer(champs.GetValueOrDefault("heure")),
+            Nettoyer(champs.GetValueOrDefault("telephone_destinataire")));
     }
 
     /// <summary>Vrai pour une valeur vide ou sans lettre ni chiffre (« … », « - », « ? »).</summary>
@@ -186,6 +193,9 @@ public static class Livraison
 
     // ---------------------------------------------------------------- Bon de livraison
 
+    // Ligne de rappel ajoutée à chaque bon (le livreur ne doit prendre que les courses de sa zone).
+    private const string RappelZone = "🙏 Merci de prendre cette course uniquement si vous êtes dans la zone et savez traiter un bon.";
+
     /// <summary>
     /// Le bon envoyé au livreur. Le numéro du client vient en priorité de la conversation (fiable), sinon de ce que
     /// le client a écrit. L'heure est affichée dans le fuseau du commerce.
@@ -196,23 +206,55 @@ public static class Livraison
         var telephone = NumeroConnu(conversation) ?? NormaliserNumero(demande.Telephone);
         var nomClient = string.IsNullOrWhiteSpace(conversation.NomClient) ? null : conversation.NomClient.Trim();
 
+        var frais = UneLigne(demande.Frais, 120);
+        var heure = UneLigne(demande.Heure, 80) ?? "à préciser par le client";
+        var nomDestinataire = UneLigne(demande.Destinataire, 80);
+        var contactDestinataire = ContactWhatsApp(demande.TelephoneDestinataire);
+
         var sb = new StringBuilder();
-        sb.AppendLine("📦 *NOUVEAU BON DE LIVRAISON*");
+        sb.AppendLine($"📦 *BON DE LIVRAISON {commerce.Nom.Trim().ToUpperInvariant()}*");
         sb.AppendLine($"N° {codeBon} · {dateLocale:dd/MM/yyyy HH:mm}");
         sb.AppendLine();
+        sb.AppendLine($"📦 *Nature du colis* : {demande.Colis.Trim()}");
         sb.AppendLine($"📍 *Départ* : {demande.Depart.Trim()}");
         sb.AppendLine($"🏁 *Arrivée* : {demande.Arrivee.Trim()}");
-        sb.AppendLine($"📦 *Colis* : {demande.Colis.Trim()}");
-        if (demande.Destinataire is not null)
-            sb.AppendLine($"👤 *Destinataire* : {demande.Destinataire}");
+        if (frais is not null)
+            sb.AppendLine($"💰 *Frais de livraison* : {frais}");
+        sb.AppendLine($"🕐 *Heure de livraison* : {heure}");
         sb.AppendLine();
 
-        sb.Append("☎️ *Client* : ");
+        sb.Append("☎️ *Client (départ)* : ");
         if (nomClient is not null) sb.Append(nomClient).Append(" · ");
         sb.AppendLine(telephone is not null ? $"+{telephone} (https://wa.me/{telephone})" : "joignable via le WhatsApp de " + commerce.Nom);
+
+        if (nomDestinataire is not null || contactDestinataire is not null)
+        {
+            sb.Append("📞 *Destinataire (arrivée)* : ");
+            sb.AppendLine(string.Join(" · ", new[] { nomDestinataire, contactDestinataire }.Where(x => x is not null)));
+        }
         sb.AppendLine();
-        sb.Append("💬 Contactez le client dès maintenant et convenez du prix avec lui avant le départ.");
+
+        sb.AppendLine(frais is not null
+            ? "💬 Contactez le client dès maintenant pour confirmer le prix et l'heure avant le départ."
+            : "💬 Contactez le client dès maintenant et convenez du prix avec lui avant le départ.");
+        sb.Append(RappelZone);
         return sb.ToString();
+    }
+
+    /// <summary>Texte sur une seule ligne (espaces réduits), tronqué à max caractères. Null si vide.</summary>
+    private static string? UneLigne(string? valeur, int max)
+    {
+        if (EstVide(valeur)) return null;
+
+        var texte = Regex.Replace(valeur!, @"\s+", " ").Trim();
+        return texte.Length > max ? texte[..max].TrimEnd() : texte;
+    }
+
+    /// <summary>« +22997000000 (https://wa.me/22997000000) » si le numéro est valide, sinon le texte tel qu'écrit. Null si vide.</summary>
+    private static string? ContactWhatsApp(string? valeur)
+    {
+        var numero = NormaliserNumero(valeur);
+        return numero is not null ? $"+{numero} (https://wa.me/{numero})" : UneLigne(valeur, 60);
     }
 
     /// <summary>Un code court pour retrouver un bon : BL-jjMM-XXXX.</summary>

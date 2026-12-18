@@ -234,8 +234,11 @@ numéro du commerce, premier message : « … je souhaite contacter le livreur N
    `LIVREUR | livreur-06 | VIGO SERVICES (VGS) | 22997000000` (référence | nom | numéro WhatsApp avec l'indicatif).
    Ces lignes sont retirées de la fiche avant l'appel au LLM : il ne voit que la référence et le nom, jamais le numéro.
 2. **Conversation** : l'agent repère la référence dans le premier message et réunit départ, arrivée et colis (et le téléphone du client si WhatsApp ne l'a pas donné).
+   Facultatifs : nom et téléphone du destinataire, heure souhaitée, frais de livraison (tarif de base de la fiche). Si la fiche du commerce les déclare obligatoires, l'agent les exige avant d'envoyer le bon.
 3. **Envoi du bon** : quand tout est réuni, le LLM répond par un bloc `[LIVRAISON]` (voir `ConstructeurPrompt`). `TraitementLot` le lit
    (`Livraison.LireDemande`), envoie le bon au numéro du livreur avec la session WhatsApp du commerce (`IMessagerie.EnvoyerTexteAsync`) et envoie la confirmation au client.
+   Le bon (`Livraison.FormaterBon`) : titre « BON DE LIVRAISON » + nom du commerce, numéro et date, nature du colis, départ, arrivée, frais, heure,
+   client (avec lien WhatsApp), destinataire, puis un rappel au livreur de ne prendre que les courses de sa zone.
 4. **Garde-fous** : référence inconnue ou champ vide → le commerçant prend la main (même mécanisme que `[RESPONSABLE]`) ;
    un même bon n'est pas renvoyé dans les 10 minutes (nouvel essai du lot, répétition du LLM) ; si un livreur écrit au numéro du commerce, l'agent ne lui répond pas
    (le commerçant voit le message dans la conversation).

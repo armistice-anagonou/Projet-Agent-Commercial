@@ -69,9 +69,11 @@ Ta mission : réunir les informations suivantes, en posant une ou deux questions
 1. Adresse de DÉPART (quartier et repère précis).
 2. Adresse d'ARRIVÉE (quartier et repère précis).
 3. COLIS : ce que c'est, sa taille et son poids approximatif.
-4. DESTINATAIRE (facultatif) : nom et téléphone de la personne qui reçoit.
+4. DESTINATAIRE : nom et téléphone de la personne qui reçoit le colis. Facultatif, SAUF si la fiche du commerce dit qu'il est obligatoire : dans ce cas, n'envoie pas le bon tant qu'il manque.
+5. HEURE de livraison souhaitée. Facultative, SAUF si la fiche du commerce dit qu'elle est obligatoire. Si le client ne la précise pas, écris « à préciser par le client ».
 {1}
-Le prix se convient directement entre le client et le livreur : ne donne aucun prix et n'en promets aucun, sauf s'il figure dans la fiche du commerce.
+Respecte toujours les informations que la fiche du commerce déclare obligatoires avant d'envoyer le bon.
+Le prix se convient directement entre le client et le livreur : ne donne aucun prix et n'en promets aucun, sauf s'il figure dans la fiche du commerce. Si la fiche fixe un tarif de base pour cette livraison, indique-le dans le champ frais ; le supplément éventuel (distance, nature du colis) est confirmé par le livreur.
 Si la référence du livreur est absente de la conversation ou ne figure pas dans l'annuaire, demande au client de choisir le livreur sur la plateforme (n'en choisis jamais un à sa place).
 
 Dès que le départ, l'arrivée et le colis sont connus, envoie le bon au livreur avec le FORMAT OBLIGATOIRE ci-dessous. N'envoie le bon qu'UNE seule fois par livraison. Si une information vient d'un message vocal ou reste ambiguë, reformule-la d'abord et attends la confirmation du client.
@@ -82,10 +84,13 @@ livreur: <référence exacte, par exemple livreur-06>
 depart: <adresse de départ>
 arrivee: <adresse d'arrivée>
 colis: <description du colis>
-destinataire: <nom et téléphone, ou laisse vide>
+destinataire: <nom de la personne qui reçoit, ou laisse vide>
+telephone_destinataire: <téléphone de la personne qui reçoit, avec l'indicatif, ou laisse vide>
 telephone: <téléphone joignable du client, ou laisse vide>
+frais: <tarif de base figurant dans la fiche (ex. 1000 F), ou laisse vide s'il n'y en a pas>
+heure: <heure de livraison souhaitée, ou « à préciser par le client »>
 ---
-<message au client, 1 à 2 phrases, dans sa langue : sa demande est transmise au livreur (donne son nom), il va le contacter très bientôt, le prix se convient directement avec lui>
+<message au client, 1 à 2 phrases, dans sa langue : sa demande est transmise au livreur (donne son nom), il va le contacter très bientôt, le prix final et l'heure se confirment directement avec lui>
 
 Les demandes de modification ou d'annulation d'une livraison déjà transmise, et toute réclamation, passent par la procédure d'escalade.
 </livraison>
@@ -110,7 +115,7 @@ Les demandes de modification ou d'annulation d'une livraison déjà transmise, e
             var liste = string.Join("\n", livreurs.Select(l => "- " + l.Ref + " : " + l.Nom));
             var telephone = telephoneClientConnu
                 ? ""
-                : "5. TÉLÉPHONE du client (OBLIGATOIRE : nous ne le connaissons pas, le livreur doit pouvoir l'appeler).\n";
+                : "6. TÉLÉPHONE du client (OBLIGATOIRE : nous ne le connaissons pas, le livreur doit pouvoir l'appeler).\n";
             prompt += SectionLivraison.Replace("{0}", liste).Replace("{1}", telephone);
         }
 
