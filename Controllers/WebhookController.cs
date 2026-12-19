@@ -122,6 +122,11 @@ public class WebhookController : Controller
             return Ok();
         }
 
+        // Aide à la configuration : affiche l'identifiant du groupe (à copier dans la ligne « GROUPE | ... » de la fiche).
+        // Placé avant le test suivant pour fonctionner aussi quand le message est écrit depuis le téléphone du numéro lié.
+        if (msg.Chat?.EndsWith("@g.us", StringComparison.Ordinal) == true)
+            _log.LogInformation("Message dans le groupe WhatsApp {Groupe} (commerce {CommerceId})", msg.Chat, commerceId);
+
         if (msg.DeMoi)
         {
             _log.LogInformation("Message ignoré : envoyé par le numéro lié lui-même ({Id})", msg.IdMessage);
