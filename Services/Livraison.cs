@@ -101,6 +101,25 @@ public static class Livraison
     private static readonly Regex RegexPrise = new(@"\bje\s+(le\s+)?prends?\b|\bj'?prends?\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex RegexCodeBon = new(@"\bBL-\d{4}-\d{4}\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
+    // « Je me désiste », « je me désister », « j'annule », « je ne peux plus »... (court, comme pour la prise).
+    private static readonly Regex RegexDesistement = new(
+        @"\bd[ée]sist|\bj'?annule\b|\bje\s+n'?y\s+vais\s+plus\b|\bje\s+ne\s+(peux|pourrai)\s+plus\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    /// <summary>Vrai si le message d'un livreur dit qu'il renonce au bon qu'il a pris.</summary>
+    public static bool EstDesistement(string? texte) =>
+        !string.IsNullOrWhiteSpace(texte) && texte.Length <= 80 && RegexDesistement.IsMatch(texte);
+
+    /// <summary>Les identifiants sous lesquels le correspondant d'une conversation peut être reconnu (numéro, identifiant WhatsApp).</summary>
+    public static List<string> IdentifiantsConversation(Conversation conversation)
+    {
+        var ids = new List<string>();
+        var numero = NumeroConnu(conversation);
+        if (numero is not null) ids.Add(numero);
+        if (!string.IsNullOrWhiteSpace(conversation.NumeroClient)) ids.Add(conversation.NumeroClient);
+        return ids;
+    }
+
     /// <summary>Vrai si le message d'un livreur dit qu'il prend la course.</summary>
     public static bool EstPrise(string? texte) =>
         !string.IsNullOrWhiteSpace(texte) && texte.Length <= 80 && RegexPrise.IsMatch(texte);
@@ -333,6 +352,12 @@ public static class Livraison
     /// <summary>Message au client quand le LLM n'en a pas écrit.</summary>
     public const string MessageClientParDefaut =
         "Votre demande de livraison a été diffusée à nos livreurs. Dès qu'un livreur la prend, il vous contacte. Le prix se convient directement avec lui.";
+
+    /// <summary>Balise que le LLM place en tête de sa réponse quand le client annule clairement une livraison déjà transmise.</summary>
+    public const string MarqueurAnnulation = "[ANNULER_LIVRAISON]";
+
+    public const string MessageAnnulationParDefaut =
+        "C'est noté, votre demande de livraison est annulée. N'hésitez pas à nous réécrire pour une nouvelle demande.";
 
     /// <summary>Empreinte d'une demande (trajet + colis) : sert à ne pas diffuser deux fois le même bon.</summary>
     public static string Empreinte(DemandeLivraison demande) =>

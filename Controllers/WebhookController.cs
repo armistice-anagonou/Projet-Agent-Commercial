@@ -25,14 +25,16 @@ public class WebhookController : Controller
     private readonly IMessagerie _messagerie;
     private readonly BonsOuverts _bons;
     private readonly MessagesLivraison _livraison;
+    private readonly ActionsBons _actions;
 
     public WebhookController(
         ILogger<WebhookController> log, IOptions<WuzapiOptions> opt, IServiceMessages messages, FileMessages file, AppDbContext db,
         NotificateurConversations notificateur, IStockageMedias stockage, IMessagerie messagerie,
-        BonsOuverts bons, MessagesLivraison livraison)
+        BonsOuverts bons, MessagesLivraison livraison, ActionsBons actions)
     {
         _bons = bons;
         _livraison = livraison;
+        _actions = actions;
         _messagerie = messagerie;
         _notificateur = notificateur;
         _stockage = stockage;
@@ -501,7 +503,9 @@ public class WebhookController : Controller
     // Journal : jamais de contenu ni de numéro.
     private async Task TraiterMessageGroupeAsync(Guid commerceId, MessageWuzapi msg)
     {
-        if (!Livraison.EstPrise(msg.Texte)) return;
+        var prise = Livraison.EstPrise(msg.Texte);
+        var desistement = !prise && Livraison.EstDesistement(msg.Texte);
+        if (!prise && !desistement) return;
 
         var commerce = await _db.Commerces.AsNoTracking().FirstOrDefaultAsync(c => c.Id == commerceId);
         if (commerce is null) return;
@@ -519,7 +523,13 @@ public class WebhookController : Controller
         }
         var nom = string.IsNullOrWhiteSpace(msg.NomClient) ? "un livreur" : msg.NomClient.Trim();
 
-        var (resultat, bon) = _bons.TenterPrendre(commerceId, Livraison.CodeDansTexte(msg.Texte), msg.MessageCite, nom);
+        if (desistement)
+        {
+            await TraiterDesistementGroupeAsync(commerce, groupe, msg, cible, nom);
+            return;
+        }
+
+        var (resultat, bon) = _bons.TenterPrendre(commerceId, Livraison.CodeDansTexte(msg.Texte), msg.MessageCite, nom, cible);
         _log.LogInformation("« Je prends » dans le groupe des livreurs : {Resultat} (bon {Code})", resultat, bon?.Code ?? "(aucun)");
 
         switch (resultat)
@@ -550,6 +560,10 @@ public class WebhookController : Controller
                 await EcrireAuGroupeAsync(commerce, groupe, $"❌ {nom}, le bon *{bon.Code}* a déjà été pris par *{bon.PreneurNom}*.");
                 break;
 
+            case ResultatPrise.Annule when bon is not null:
+                await EcrireAuGroupeAsync(commerce, groupe, $"⛔ {nom}, le bon *{bon.Code}* a été annulé par le client.");
+                break;
+
             case ResultatPrise.Expire when bon is not null:
                 await EcrireAuGroupeAsync(commerce, groupe, $"⌛ {nom}, le bon *{bon.Code}* a expiré.");
                 break;
@@ -559,6 +573,19 @@ public class WebhookController : Controller
                     $"{nom}, plusieurs bons sont ouverts : répondez directement au bon voulu, ou écrivez *Je prends BL-xxxx-xxxx* avec son numéro.");
                 break;
         }
+    }
+
+    // Un livreur écrit dans le groupe qu'il se désiste : le bon qu'il avait pris est remis à disposition des autres.
+    private async Task TraiterDesistementGroupeAsync(Commerce commerce, string groupe, MessageWuzapi msg, string cible, string nom)
+    {
+        var (resultat, bon, nomAncien) = _bons.Desister(commerce.Id, Livraison.CodeDansTexte(msg.Texte), msg.MessageCite, new[] { cible });
+        _log.LogInformation("Désistement dans le groupe des livreurs : {Resultat} (bon {Code})", resultat, bon?.Code ?? "(aucun)");
+
+        if (resultat == ResultatDesistement.Desiste && bon is not null)
+            await _actions.DesisterAsync(bon, nomAncien ?? nom, cible);
+        else if (resultat == ResultatDesistement.Ambigu)
+            await EcrireAuGroupeAsync(commerce, groupe,
+                $"{nom}, vous avez plusieurs bons en cours : écrivez *Je me désiste BL-xxxx-xxxx* avec le numéro du bon.");
     }
 
     private async Task EcrireAuGroupeAsync(Commerce commerce, string groupe, string texte)

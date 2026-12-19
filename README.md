@@ -247,7 +247,13 @@ puis **diffuse le bon dans le groupe WhatsApp des livreurs** : le premier livreu
    envoie un message d'attente au client et passe la conversation « À traiter » : le commerçant reprend la main.
 6. **Garde-fous** : groupe absent ou champ vide → le commerçant prend la main ; un même bon n'est pas rediffusé dans les 10 minutes ; seuls les messages du groupe configuré sont lus,
    et seulement s'ils disent « Je prends » (message court).
-7. **Limite de cette version** : les bons ouverts sont **en mémoire**. Un redémarrage de l'application les fait oublier (le client n'est alors pas prévenu de l'expiration).
+7. **Annulation et désistement** :
+   - *Le client annule* : le LLM répond par `[ANNULER_LIVRAISON] …` ; le bon est fermé, le groupe reçoit « ❌ Le client a annulé le bon … » et, si un livreur l'avait pris, il est prévenu en privé.
+     Sans bon actif connu (déjà expiré, ou application redémarrée), l'agent ne confirme rien : le commerçant prend la main.
+   - *Le livreur se désiste* : il écrit « Je me désiste » (dans le groupe en répondant au bon, ou en privé au numéro du commerce). Seul le livreur qui a pris le bon le peut.
+     Le bon est rediffusé dans le groupe avec un nouveau délai, le livreur reçoit une confirmation, le client est informé qu'on cherche un autre livreur.
+   - Un livreur qui a un bon en cours et écrit en privé au numéro du commerce n'est pas traité comme un client : l'agent ne lui répond pas.
+8. **Limite de cette version** : les bons ouverts sont **en mémoire**. Un redémarrage de l'application les fait oublier (le client n'est alors pas prévenu de l'expiration).
    Évolution prévue : une table `BonLivraison` en base.
 
 ## Limites de l'offre gratuite (déploiement de test)

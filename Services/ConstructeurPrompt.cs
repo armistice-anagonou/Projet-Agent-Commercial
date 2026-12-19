@@ -88,7 +88,8 @@ heure: <heure de livraison souhaitée, ou « à préciser par le client »>
 ---
 <message au client, 1 à 2 phrases, dans sa langue : sa demande est transmise à nos livreurs, dès qu'un livreur la prend il le contacte très bientôt, le prix final et l'heure se confirment directement avec lui. Ne cite aucun nom de livreur.>
 
-Les demandes de modification ou d'annulation d'une livraison déjà transmise, et toute réclamation, passent par la procédure d'escalade.
+ANNULATION : si le client demande CLAIREMENT d'annuler sa livraison déjà transmise, ta réponse commence par la balise exacte `[ANNULER_LIVRAISON]` suivie d'un espace, puis d'un court message (1 à 2 phrases, dans sa langue) confirmant que l'annulation est prise en compte. En cas de doute (« peut-être », question sur le prix, demande de modification), ne mets pas la balise : demande-lui d'abord de confirmer.
+Les demandes de modification d'une livraison déjà transmise, et toute réclamation, passent par la procédure d'escalade.
 </livraison>
 """;
 

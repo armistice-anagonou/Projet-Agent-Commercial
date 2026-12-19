@@ -45,6 +45,7 @@ public class TraitementLot
     private readonly NotificateurConversations _notificateur;
     private readonly ConvertisseurHeure _heure;
     private readonly BonsOuverts _bons;
+    private readonly ActionsBons _actions;
     private readonly ILogger<TraitementLot> _log;
     private readonly SemaphoreSlim _appelsLlm; // limite les appels simultanés au LLM
 
@@ -56,7 +57,7 @@ public class TraitementLot
     public TraitementLot(
         IServiceScopeFactory scopes, FileMessages file, IStockageMedias medias, IOptions<LlmOptions> llmOptions,
         IOptions<TranscriptionOptions> transcription, IConfiguration config,
-        NotificateurConversations notificateur, ConvertisseurHeure heure, BonsOuverts bons, ILogger<TraitementLot> log)
+        NotificateurConversations notificateur, ConvertisseurHeure heure, BonsOuverts bons, ActionsBons actions, ILogger<TraitementLot> log)
     {
         _scopes = scopes;
         _file = file;
@@ -67,6 +68,7 @@ public class TraitementLot
         _notificateur = notificateur;
         _heure = heure;
         _bons = bons;
+        _actions = actions;
         _log = log;
         _appelsLlm = new SemaphoreSlim(Math.Max(1, config.GetValue("Rafales:AppelsLlmSimultanes", 4)));
     }
@@ -139,6 +141,29 @@ public class TraitementLot
             return;
         }
 
+        // Un livreur du groupe qui a pris un bon n'est pas un client : l'agent ne lui répond pas.
+        // S'il écrit en privé qu'il se désiste, le bon est remis à disposition des autres livreurs.
+        var identifiants = Livraison.IdentifiantsConversation(conversation);
+        if (_bons.BonsPrisPar(commerce.Id, identifiants).Count > 0)
+        {
+            var textes = lot.Select(m => m.Texte).Where(x => !string.IsNullOrWhiteSpace(x)).ToList();
+            if (textes.Any(x => Livraison.EstDesistement(x)))
+            {
+                var code = textes.Select(x => Livraison.CodeDansTexte(x)).FirstOrDefault(c => c is not null);
+                var (resultat, bon, nomAncien) = _bons.Desister(commerce.Id, code, null, identifiants);
+                _log.LogInformation("Désistement en privé (conversation {ConversationId}) : {Resultat} (bon {Code})",
+                    conversation.Id, resultat, bon?.Code ?? "(aucun)");
+                if (resultat == ResultatDesistement.Desiste && bon is not null)
+                    await _actions.DesisterAsync(bon, nomAncien ?? "Le livreur", identifiants.FirstOrDefault() ?? "");
+            }
+
+            MarquerTraites(lot);
+            await db.SaveChangesAsync(ct);
+            _log.LogInformation("Lot de {Nombre} message(s) : conversation {ConversationId} d'un livreur ayant un bon en cours, l'agent ne répond pas",
+                lot.Count, conversation.Id);
+            return;
+        }
+
         // L'agent prend le lot en charge : les messages du client sont marqués comme lus (coches bleues).
         var messagerie = scope.ServiceProvider.GetRequiredService<IMessagerie>();
         await messagerie.MarquerLuAsync(commerce, conversation.NumeroClient,
@@ -199,6 +224,22 @@ public class TraitementLot
 
             if (string.IsNullOrWhiteSpace(reponse))
                 raisonAttente = "réponse impossible";
+            else if (reponse.Contains(Livraison.MarqueurAnnulation, StringComparison.OrdinalIgnoreCase))
+            {
+                // Le client annule sa livraison : les bons de sa conversation sont fermés, le groupe (et le livreur s'il y en a un) est prévenu.
+                var annules = _bons.AnnulerParClient(conversation.Id);
+                if (annules.Count == 0)
+                {
+                    // Aucun bon actif connu (déjà expiré, déjà annulé ou application redémarrée) : on ne confirme rien, le commerçant prend la main.
+                    raisonAttente = "annulation sans bon actif connu";
+                }
+                else
+                {
+                    foreach (var (bon, avant) in annules)
+                        await _actions.AnnulerParClientAsync(bon, avant);
+                    texteReponse = TexteApresMarqueur(reponse, Livraison.MarqueurAnnulation) ?? Livraison.MessageAnnulationParDefaut;
+                }
+            }
             else if (reponse.Contains("[RESPONSABLE]", StringComparison.OrdinalIgnoreCase))
             {
                 raisonAttente = "demande de responsable";
@@ -259,7 +300,7 @@ public class TraitementLot
         var bonGroupe = Livraison.FormaterBonGroupe(demande, conversation.Commerce, dateLocale, code, (int)_bons.Duree.TotalMinutes);
 
         // Le bon est enregistré AVANT l'envoi : un livreur très rapide ne doit pas arriver avant lui.
-        _bons.Ajouter(code, conversation.CommerceId, conversation.Id, groupe, bonComplet);
+        _bons.Ajouter(code, conversation.CommerceId, conversation.Id, groupe, bonComplet, bonGroupe);
         try
         {
             var idMessage = await messagerie.EnvoyerTexteAsync(conversation.Commerce, groupe, bonGroupe, ct);
@@ -274,6 +315,14 @@ public class TraitementLot
 
         _log.LogInformation("Livraison (conversation {ConversationId}) : bon {Code} diffusé dans le groupe des livreurs", conversation.Id, code);
         return message;
+    }
+
+    // Le texte qui suit un marqueur (300 caractères au plus), ou null s'il est vide.
+    private static string? TexteApresMarqueur(string reponse, string marqueur)
+    {
+        var texte = reponse.Replace(marqueur, " ", StringComparison.OrdinalIgnoreCase).Trim();
+        if (texte.Length == 0) return null;
+        return texte.Length > 300 ? texte[..300].TrimEnd() : texte;
     }
 
     // Retire le marqueur [RESPONSABLE] de la réponse du LLM : le texte restant (nettoyé, 300 caractères au plus)

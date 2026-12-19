@@ -135,6 +135,7 @@ builder.Services.AddHostedService<TraitementMessagesService>();
 // Livraison : bons diffusés dans le groupe des livreurs (en mémoire), surveillance de leur expiration, messages au client.
 builder.Services.AddSingleton<BonsOuverts>();
 builder.Services.AddScoped<MessagesLivraison>();
+builder.Services.AddSingleton<ActionsBons>();
 builder.Services.AddHostedService<SurveillanceBons>();
 
 // wuzapi : le jeton admin et la clé HMAC viennent des secrets Codespaces
